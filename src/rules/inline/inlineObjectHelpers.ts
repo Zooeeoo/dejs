@@ -1,8 +1,8 @@
 import * as t from "@babel/types";
 import traversePkg from "@babel/traverse";
 import type { NodePath } from "@babel/traverse";
-import type { Pass } from "../types.js";
-import { getMemberName, isPureExpression } from "../util.js";
+import { defineRule } from "../../engine/index.js";
+import { getMemberName, isPureExpression } from "../../util.js";
 
 const traverse = traversePkg.default || traversePkg;
 
@@ -28,22 +28,13 @@ function safeReturn(expression: t.Expression, params: string[]): boolean {
       if (names.has(node.name)) used.add(node.name);
       return true;
     }
-    if (
-      t.isStringLiteral(node) || t.isNumericLiteral(node) ||
-      t.isBooleanLiteral(node) || t.isNullLiteral(node)
-    ) return true;
+    if (t.isStringLiteral(node) || t.isNumericLiteral(node) || t.isBooleanLiteral(node) || t.isNullLiteral(node)) return true;
     if (t.isBinaryExpression(node) || t.isLogicalExpression(node)) return visit(node.left) && visit(node.right);
     if (t.isUnaryExpression(node)) return visit(node.argument);
-    if (t.isCallExpression(node)) {
-      if (!visit(node.callee)) return false;
-      return node.arguments.every((arg) => !t.isSpreadElement(arg) && visit(arg));
-    }
-    if (t.isMemberExpression(node)) {
-      return visit(node.object) && (!node.computed || visit(node.property));
-    }
+    if (t.isCallExpression(node)) return visit(node.callee) && node.arguments.every((argument) => !t.isSpreadElement(argument) && visit(argument));
+    if (t.isMemberExpression(node)) return visit(node.object) && (!node.computed || visit(node.property));
     return false;
   };
-
   return visit(expression) && params.every((name) => used.has(name));
 }
 
@@ -81,13 +72,9 @@ function readHelper(init: t.ObjectExpression): HelperMap {
       ? property.key.name
       : t.isStringLiteral(property.key) ? property.key.value : null;
     if (!name) continue;
-
     const fn = readFunction(property.value);
     if (fn) helper.set(name, fn);
-    else if (
-      t.isStringLiteral(property.value) || t.isNumericLiteral(property.value) ||
-      t.isBooleanLiteral(property.value) || t.isNullLiteral(property.value)
-    ) {
+    else if (t.isStringLiteral(property.value) || t.isNumericLiteral(property.value) || t.isBooleanLiteral(property.value) || t.isNullLiteral(property.value)) {
       helper.set(name, { kind: "literal", value: property.value });
     }
   }
@@ -97,15 +84,13 @@ function readHelper(init: t.ObjectExpression): HelperMap {
 function countUses(node: t.Node, names: Set<string>, result = new Map<string, number>()): Map<string, number> {
   if (t.isIdentifier(node)) {
     if (names.has(node.name)) result.set(node.name, (result.get(node.name) ?? 0) + 1);
-    return result;
-  }
-  if (t.isBinaryExpression(node) || t.isLogicalExpression(node)) {
+  } else if (t.isBinaryExpression(node) || t.isLogicalExpression(node)) {
     countUses(node.left, names, result);
     countUses(node.right, names, result);
   } else if (t.isUnaryExpression(node)) countUses(node.argument, names, result);
   else if (t.isCallExpression(node)) {
     countUses(node.callee, names, result);
-    for (const arg of node.arguments) if (!t.isSpreadElement(arg)) countUses(arg, names, result);
+    for (const argument of node.arguments) if (!t.isSpreadElement(argument)) countUses(argument, names, result);
   } else if (t.isMemberExpression(node)) {
     countUses(node.object, names, result);
     if (node.computed) countUses(node.property, names, result);
@@ -130,9 +115,9 @@ function substitute(node: t.Node, replacements: Map<string, t.Expression>): t.Ex
     const callee = substitute(node.callee, replacements);
     if (!callee) return null;
     const args: t.Expression[] = [];
-    for (const arg of node.arguments) {
-      if (t.isSpreadElement(arg)) return null;
-      const next = substitute(arg, replacements);
+    for (const argument of node.arguments) {
+      if (t.isSpreadElement(argument)) return null;
+      const next = substitute(argument, replacements);
       if (!next) return null;
       args.push(next);
     }
@@ -148,12 +133,12 @@ function substitute(node: t.Node, replacements: Map<string, t.Expression>): t.Ex
   return null;
 }
 
-export const inlineHelpers: Pass = {
-  name: "inlineHelpers",
-  run(ast) {
+export const inlineObjectHelpers = defineRule({
+  id: "inline.object-helpers",
+  phase: "inline",
+  apply(context) {
     const helpers = new Map<t.Node, HelperMap>();
-
-    traverse(ast, {
+    traverse(context.ast, {
       VariableDeclarator: {
         exit(path: NodePath<t.VariableDeclarator>) {
           if (!t.isIdentifier(path.node.id)) return;
@@ -166,8 +151,7 @@ export const inlineHelpers: Pass = {
         },
       },
     });
-
-    traverse(ast, {
+    traverse(context.ast, {
       VariableDeclarator: {
         exit(path: NodePath<t.VariableDeclarator>) {
           if (!t.isIdentifier(path.node.id) || !t.isIdentifier(path.node.init)) return;
@@ -179,8 +163,8 @@ export const inlineHelpers: Pass = {
       },
     });
 
-    let changed = false;
-    traverse(ast, {
+    let changes = 0;
+    traverse(context.ast, {
       CallExpression: {
         exit(path) {
           if (!t.isMemberExpression(path.node.callee) || !t.isIdentifier(path.node.callee.object)) return;
@@ -189,7 +173,6 @@ export const inlineHelpers: Pass = {
           const name = getMemberName(path.node.callee);
           const property = name && helper?.get(name);
           if (!property || property.kind !== "function") return;
-
           const args = path.node.arguments;
           if (args.length !== property.params.length || args.some(t.isSpreadElement)) return;
           const uses = countUses(property.result, new Set(property.params));
@@ -200,7 +183,7 @@ export const inlineHelpers: Pass = {
           const replacement = substitute(property.result, replacements);
           if (!replacement) return;
           path.replaceWith(replacement);
-          changed = true;
+          changes++;
         },
       },
       MemberExpression: {
@@ -213,10 +196,10 @@ export const inlineHelpers: Pass = {
           if (!property || property.kind !== "literal") return;
           if (path.parentPath.isAssignmentExpression() && path.parentKey === "left") return;
           path.replaceWith(t.cloneNode(property.value, true));
-          changed = true;
+          changes++;
         },
       },
     });
-    return changed;
+    return changes;
   },
-};
+});

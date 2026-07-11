@@ -3,35 +3,36 @@ import path from "node:path";
 import parserPkg from "@babel/parser";
 import generatorPkg from "@babel/generator";
 import type * as t from "@babel/types";
-import { runPipeline } from "./pipeline.js";
-import { corePasses } from "./passes/index.js";
-import type { Fingerprint, Pass, PassError, PipelineResult } from "./types.js";
+import { runPipeline } from "./engine/index.js";
+import { coreProfile } from "./profiles/index.js";
+import type { AnalysisProviders } from "./analysis/index.js";
+import type {
+  PipelineResult,
+  Rule,
+  RuleDiagnostic,
+  RuleError,
+} from "./engine/index.js";
+import type { Fingerprint, Profile } from "./profile.js";
 
 const parser = (parserPkg as typeof parserPkg & { default?: typeof parserPkg }).default ?? parserPkg;
 const generate = (generatorPkg as typeof generatorPkg & { default?: typeof generatorPkg }).default ?? generatorPkg;
 
 /**
- * 用户配置的预设：一组 pass 与站点指纹，可被 Options 引用。
- */
-export interface Profile {
-  passes?: Pass[];
-  fingerprint?: Fingerprint;
-}
-
-/**
  * 反混淆运行的完整选项。
  *
- * pass 来源优先级：options.passes > profile.passes > corePasses；
- * fingerprint 采取 profile 与 options 浅合并。
+ * 规则来源优先级：options.rules > profile.rules > coreProfile.rules；
+ * fingerprint 与 Provider 在 Profile 基础上叠加调用级配置。
  */
 export interface Options {
   profile?: Profile;
-  passes?: Pass[];
+  rules?: readonly Rule[];
   fingerprint?: Fingerprint;
+  providers?: AnalysisProviders;
   maxRounds?: number;
   parserOptions?: Record<string, unknown>;
   generatorOptions?: Record<string, unknown>;
-  onError?: (error: PassError) => void;
+  onError?: (error: RuleError) => void;
+  onDiagnostic?: (diagnostic: RuleDiagnostic) => void;
 }
 
 /**
@@ -77,7 +78,7 @@ export function generateSource(ast: t.File, options: Record<string, unknown> = {
  * 对源码字符串执行反混淆。
  *
  * 流程：parse → runPipeline → generate。
- * pass 来源与 fingerprint 合并规则见 {@link Options}。
+ * 规则来源、Provider 与 fingerprint 合并规则见 {@link Options}。
  *
  * @param source - 待反混淆的源码字符串
  * @param options - 运行选项
@@ -85,12 +86,20 @@ export function generateSource(ast: t.File, options: Record<string, unknown> = {
  */
 export function deobfuscate(source: string, options: Options = {}): Result {
   const ast = parseSource(source, options.parserOptions);
-  const profile = options.profile ?? {};
+  const profile = options.profile ?? coreProfile;
+  const providers: AnalysisProviders = {
+    valueResolvers: [
+      ...(options.providers?.valueResolvers ?? []),
+      ...(profile.providers?.valueResolvers ?? []),
+    ],
+  };
   const result = runPipeline(ast, {
-    passes: options.passes ?? profile.passes ?? corePasses,
+    rules: options.rules ?? profile.rules,
     fingerprint: { ...profile.fingerprint, ...options.fingerprint },
+    providers,
     maxRounds: options.maxRounds,
     onError: options.onError,
+    onDiagnostic: options.onDiagnostic,
   });
   return { ...result, ast, code: generateSource(ast, options.generatorOptions) };
 }

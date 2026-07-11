@@ -13,7 +13,7 @@
   },
   "imports": {
     "#dejs": "./src/index.ts",
-    "#dejs/passes": "./src/passes/index.ts",
+    "#dejs/rules": "./src/rules/index.ts",
     "#fixtures/*": "./fixtures/*"
   },
   "scripts": {

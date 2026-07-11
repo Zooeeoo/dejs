@@ -1,15 +1,16 @@
 import * as t from "@babel/types";
 import traversePkg from "@babel/traverse";
 import type { NodePath } from "@babel/traverse";
-import type { Pass } from "../types.js";
+import { defineRule } from "../../engine/index.js";
 
 const traverse = traversePkg.default || traversePkg;
 
-export const mergeObjectProps: Pass = {
-  name: "mergeObjectProps",
-  run(ast) {
-    let changed = false;
-    traverse(ast, {
+export const mergeObjectProperties = defineRule({
+  id: "decode.object-properties",
+  phase: "decode",
+  apply(context) {
+    let changes = 0;
+    traverse(context.ast, {
       VariableDeclarator: {
         exit(path: NodePath<t.VariableDeclarator>) {
           const { id, init } = path.node;
@@ -52,28 +53,28 @@ export const mergeObjectProps: Pass = {
                 t.isIdentifier(entry.left.object, { name: id.name }),
               )) {
                 statement.remove();
-                changed = true;
+                changes++;
                 continue;
               }
               if (t.isAssignmentExpression(expression, { operator: "=" }) && assignmentNodes.has(expression)) {
                 statement.remove();
-                changed = true;
+                changes++;
                 continue;
               }
             }
             const parent = item.path.parentPath;
             if (parent?.isSequenceExpression()) {
               item.path.remove();
-              changed = true;
+              changes++;
             } else if (parent?.isExpressionStatement() && parent.node.expression === item.path.node) {
               parent.remove();
-              changed = true;
+              changes++;
             }
           }
           path.scope.crawl();
         },
       },
     });
-    return changed;
+    return changes;
   },
-};
+});

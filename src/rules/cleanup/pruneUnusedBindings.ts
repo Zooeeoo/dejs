@@ -1,15 +1,15 @@
-import * as t from "@babel/types";
 import traversePkg from "@babel/traverse";
 import type { NodePath } from "@babel/traverse";
-import type { Pass } from "../types.js";
-import { isPureExpression } from "../util.js";
+import { defineRule } from "../../engine/index.js";
+import { isPureExpression } from "../../util.js";
 
 const traverse = traversePkg.default || traversePkg;
 
-export const pruneBindings: Pass = {
-  name: "pruneBindings",
-  run(ast) {
-    let changed = false;
+export const pruneUnusedBindings = defineRule({
+  id: "cleanup.unused-bindings",
+  phase: "cleanup",
+  apply(context) {
+    let changes = 0;
     const clean = (scope: any) => {
       let scopeChanged = true;
       while (scopeChanged) {
@@ -21,20 +21,17 @@ export const pruneBindings: Pass = {
           if (path.removed) continue;
           if (path.isFunctionDeclaration() || (path.isVariableDeclarator() && (!path.node.init || isPureExpression(path.node.init)))) {
             path.remove();
-            changed = true;
+            changes++;
             scopeChanged = true;
           }
         }
       }
     };
-
-    traverse(ast, {
+    traverse(context.ast, {
       Program: { exit(path) { clean(path.scope); } },
       Function: { exit(path) { clean(path.scope); } },
       BlockStatement: { exit(path) { if (path.scope !== path.parentPath?.scope) clean(path.scope); } },
     });
-    return changed;
+    return changes;
   },
-};
-
-void t;
+});

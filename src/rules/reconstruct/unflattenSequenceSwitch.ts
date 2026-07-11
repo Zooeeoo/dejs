@@ -1,11 +1,11 @@
 import * as t from "@babel/types";
 import traversePkg from "@babel/traverse";
 import type { NodePath } from "@babel/traverse";
-import type { Pass } from "../types.js";
+import { defineRule } from "../../engine/index.js";
 
 const traverse = traversePkg.default || traversePkg;
 
-interface FlowInfo {
+interface SequenceInfo {
   parts: string[];
   declaration: NodePath<t.VariableDeclarator>;
 }
@@ -17,40 +17,38 @@ function staticTrue(node: t.Expression): boolean {
     (t.isArrayExpression(node.argument.argument) || t.isObjectExpression(node.argument.argument));
 }
 
-export const flattenSwitch: Pass = {
-  name: "flattenSwitch",
-  run(ast) {
-    let changed = false;
-    const arrays = new Map<t.Node, FlowInfo>();
-
-    traverse(ast, {
+export const unflattenSequenceSwitch = defineRule({
+  id: "reconstruct.sequence-switch",
+  phase: "reconstruct",
+  apply(context) {
+    const sequences = new Map<t.Node, SequenceInfo>();
+    traverse(context.ast, {
       VariableDeclarator: {
         exit(path: NodePath<t.VariableDeclarator>) {
           const { id, init } = path.node;
-          if (!t.isIdentifier(id) || !t.isCallExpression(init) || !t.isMemberExpression(init.callee)) return;
-          if (!t.isStringLiteral(init.callee.object) || init.arguments.length !== 1 || !t.isStringLiteral(init.arguments[0])) return;
-          const property = init.callee.property;
-          const method = t.isIdentifier(property) ? property.name : t.isStringLiteral(property) ? property.value : null;
-          if (method !== "split") return;
+          if (!t.isIdentifier(id) || !init) return;
+          const initPath = path.get("init");
+          if (Array.isArray(initPath) || !initPath.node) return;
+          const result = context.analysis.values.resolve(initPath as NodePath);
+          if (!result.confident || !Array.isArray(result.value)) return;
+          if (result.value.some((part) => typeof part !== "string" && typeof part !== "number")) return;
           const binding = path.scope.getBinding(id.name);
-          if (binding) arrays.set(binding.path.node, { parts: init.callee.object.value.split(init.arguments[0].value), declaration: path });
+          if (binding) sequences.set(binding.path.node, { parts: result.value.map(String), declaration: path });
         },
       },
     });
 
-    const flatten = (path: NodePath, body: t.Node, leading: t.Statement[] = []): boolean => {
+    const rewrite = (path: NodePath, body: t.Node, leading: t.Statement[] = []): boolean => {
       if (!t.isBlockStatement(body) || !body.body.length) return false;
       const first = body.body[0];
       if (!t.isSwitchStatement(first) || body.body.length > 2 || (body.body.length === 2 && !t.isBreakStatement(body.body[1]))) return false;
       if (t.isWhileStatement(path.node) && !staticTrue(path.node.test)) return false;
-
       const discriminant = first.discriminant;
       if (!t.isMemberExpression(discriminant) || !discriminant.computed || !t.isIdentifier(discriminant.object)) return false;
-      const arrayBinding = path.scope.getBinding(discriminant.object.name);
-      const info = arrayBinding ? arrays.get(arrayBinding.path.node) : undefined;
+      const sequenceBinding = path.scope.getBinding(discriminant.object.name);
+      const info = sequenceBinding ? sequences.get(sequenceBinding.path.node) : undefined;
       if (!info || !t.isUpdateExpression(discriminant.property, { operator: "++" }) || discriminant.property.prefix) return false;
       if (!t.isIdentifier(discriminant.property.argument)) return false;
-
       const indexBinding = path.scope.getBinding(discriminant.property.argument.name);
       if (!indexBinding?.path.isVariableDeclarator() || !t.isNumericLiteral(indexBinding.path.node.init, { value: 0 })) return false;
 
@@ -67,25 +65,29 @@ export const flattenSwitch: Pass = {
       }
       if (invalid || new Set(info.parts).size !== info.parts.length) return false;
 
-      const flattened: t.Statement[] = [];
+      const statements: t.Statement[] = [];
       for (const key of info.parts) {
         const item = cases.get(key);
         if (!item || !item.consequent.length) return false;
-        const statements = item.consequent.slice();
-        if (!t.isContinueStatement(statements.pop())) return false;
-        if (statements.some((statement) => t.isBreakStatement(statement) || t.isContinueStatement(statement))) return false;
-        flattened.push(...statements);
+        const consequent = item.consequent.slice();
+        if (!t.isContinueStatement(consequent.pop())) return false;
+        if (consequent.some((statement) => t.isBreakStatement(statement) || t.isContinueStatement(statement))) return false;
+        statements.push(...consequent);
       }
-      if (!flattened.length) return false;
-
-      const onlyDispatcherUse = arrayBinding?.referencePaths.every((reference) => reference.findParent((parent) => parent.node === first)) ?? false;
-      path.replaceWith(t.blockStatement([...leading, ...flattened]));
+      if (!statements.length) return false;
+      const onlyDispatcherUse = sequenceBinding?.referencePaths.every((reference) => reference.findParent((parent) => parent.node === first)) ?? false;
+      path.replaceWith(t.blockStatement([...leading, ...statements]));
       if (onlyDispatcherUse && !info.declaration.removed) info.declaration.remove();
       return true;
     };
 
-    traverse(ast, {
-      WhileStatement: { exit(path) { if (flatten(path, path.node.body)) changed = true; } },
+    let changes = 0;
+    traverse(context.ast, {
+      WhileStatement: {
+        exit(path) {
+          if (rewrite(path, path.node.body)) changes++;
+        },
+      },
       ForStatement: {
         exit(path) {
           if (path.node.test !== null || path.node.update !== null) return;
@@ -95,10 +97,10 @@ export const flattenSwitch: Pass = {
             else if (t.isExpression(path.node.init)) leading.push(t.expressionStatement(path.node.init));
             else return;
           }
-          if (flatten(path, path.node.body, leading)) changed = true;
+          if (rewrite(path, path.node.body, leading)) changes++;
         },
       },
     });
-    return changed;
+    return changes;
   },
-};
+});
