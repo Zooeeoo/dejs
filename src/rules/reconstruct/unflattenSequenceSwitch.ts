@@ -66,11 +66,13 @@ export const unflattenSequenceSwitch = defineRule({
       if (invalid || new Set(info.parts).size !== info.parts.length) return false;
 
       const statements: t.Statement[] = [];
-      for (const key of info.parts) {
+      for (const [index, key] of info.parts.entries()) {
         const item = cases.get(key);
         if (!item || !item.consequent.length) return false;
         const consequent = item.consequent.slice();
-        if (!t.isContinueStatement(consequent.pop())) return false;
+        const terminal = consequent.pop();
+        const isFinalCase = index === info.parts.length - 1;
+        if (!t.isContinueStatement(terminal) && !(isFinalCase && t.isReturnStatement(terminal))) return false;
         if (consequent.some((statement) => t.isBreakStatement(statement) || t.isContinueStatement(statement))) return false;
         statements.push(...consequent);
       }
