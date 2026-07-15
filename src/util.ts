@@ -1,4 +1,26 @@
 import * as t from "@babel/types";
+import generatorPkg from "@babel/generator";
+import parserPkg from "@babel/parser";
+
+const parser = (parserPkg as typeof parserPkg & { default?: typeof parserPkg }).default ?? parserPkg;
+const generate = (generatorPkg as typeof generatorPkg & { default?: typeof generatorPkg }).default ?? generatorPkg;
+
+/**
+ * 将 JavaScript 源码生成紧凑形式。
+ *
+ * 仅移除注释和非必要空白，不会改写变量名或执行语义级优化。适合在运行
+ * 带有格式化检测的浏览器脚本前，将可读源码转换为接近浏览器线上版本的形式。
+ *
+ * @param source - 待压缩的 JavaScript 源码
+ * @returns 去除注释、换行和非必要空白后的源码
+ */
+export function compressJavaScript(source: string): string {
+  const ast = parser.parse(source, {
+    sourceType: "unambiguous",
+    allowReturnOutsideFunction: true,
+  });
+  return generate(ast, { comments: false, compact: true }).code;
+}
 
 /**
  * 把 JS 值转成 Babel 字面量 AST 节点。

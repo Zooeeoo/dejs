@@ -50,3 +50,4 @@ export type {
 export { coreProfile } from "./profiles/index.js";
 export { coreRules } from "./rules/index.js";
 export * from "./rules/index.js";
+export { compressJavaScript } from "./util.js";
