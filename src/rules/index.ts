@@ -1,5 +1,6 @@
 import type { Rule } from "../engine/index.js";
 import { normalizeStrings } from "./normalize/normalizeStrings.js";
+import { foldDecryptWrappers } from "./decode/foldDecryptWrappers.js";
 import { foldKnownCalls } from "./decode/foldKnownCalls.js";
 import { mergeObjectProperties } from "./decode/mergeObjectProperties.js";
 import { foldConstants } from "./simplify/foldConstants.js";
@@ -10,6 +11,7 @@ import { pruneUnusedBindings } from "./cleanup/pruneUnusedBindings.js";
 
 export const coreRules: readonly Rule[] = [
   normalizeStrings,
+  foldDecryptWrappers,
   foldKnownCalls,
   foldConstants,
   foldConditions,
@@ -18,6 +20,7 @@ export const coreRules: readonly Rule[] = [
 
 export {
   normalizeStrings,
+  foldDecryptWrappers,
   foldKnownCalls,
   mergeObjectProperties,
   foldConstants,

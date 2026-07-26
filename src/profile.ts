@@ -5,6 +5,7 @@ import type { Rule } from "./engine/index.js";
 export interface Fingerprint {
   decryptTargetName?: string;
   decryptFn?: (...args: (string | number)[]) => string;
+  decryptWrapperMaxDepth?: number;
 }
 
 /** 一套可复用的反混淆能力配方。 */

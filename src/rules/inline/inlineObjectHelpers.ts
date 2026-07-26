@@ -20,6 +20,13 @@ interface LiteralProperty {
 type HelperProperty = InlineFunction | LiteralProperty;
 type HelperMap = Map<string, HelperProperty>;
 
+function isWriteTarget(path: NodePath<t.MemberExpression>): boolean {
+  const parent = path.parentPath;
+  return (parent.isAssignmentExpression() && path.parentKey === "left") ||
+    (parent.isUpdateExpression() && path.parentKey === "argument") ||
+    ((parent.isForInStatement() || parent.isForOfStatement()) && path.parentKey === "left");
+}
+
 function safeReturn(expression: t.Expression, params: string[]): boolean {
   const names = new Set(params);
   const used = new Set<string>();
@@ -194,7 +201,7 @@ export const inlineObjectHelpers = defineRule({
           const name = getMemberName(path.node);
           const property = name && helper?.get(name);
           if (!property || property.kind !== "literal") return;
-          if (path.parentPath.isAssignmentExpression() && path.parentKey === "left") return;
+          if (isWriteTarget(path)) return;
           path.replaceWith(t.cloneNode(property.value, true));
           changes++;
         },
