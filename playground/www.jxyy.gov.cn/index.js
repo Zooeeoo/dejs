@@ -8,21 +8,31 @@
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { rules } from "../rule.js";
+import {
+  coreRules,
+  mergeObjectProperties,
+  pruneUnusedBindings,
+  unflattenSequenceSwitch,
+} from "#dejs";
 import { deobfuscate, loadFingerprint } from "../util.js";
 
 const directory = dirname(fileURLToPath(import.meta.url));
-const siteRule = rules["www.jxyy.gov.cn"];
+
+// ── 站点规则 ──────────────────────────────────────────────────────────
+// decryptTargetName: 站点解密函数的标识符名称
+// rules: 该站点适用的规则组合（coreRules 为 6 条默认规则）
+const decryptTargetName = "a0_0xf9c3";
+const rules = [
+  ...coreRules,
+  mergeObjectProperties,
+  unflattenSequenceSwitch,
+  pruneUnusedBindings,
+];
 
 const [fingerprintSource, source] = await Promise.all([
   readFile(join(directory, "fingerprint.js"), "utf8"),
   readFile(join(directory, "source-obfuscated.js"), "utf8"),
 ]);
 
-await deobfuscate(
-  source,
-  loadFingerprint(fingerprintSource),
-  siteRule.decryptTargetName,
-  directory,
-  siteRule.rules,
-);
+const fingerprint = loadFingerprint(fingerprintSource);
+await deobfuscate(source, fingerprint, decryptTargetName, directory, rules);

@@ -53,7 +53,10 @@ src/
     ├── reconstruct/        # 阶段 5：结构还原
     └── cleanup/            # 阶段 6：清理收尾
 playground/
-└── rule.js                 # 各站点的规则配置
+├── logger.js               # 统一日志输出
+├── util.js                 # 公共工具：指纹加载、反混淆执行
+└── <站点>/
+    └── index.js            # 站点规则配置（decryptTargetName + rules）与入口
 docs/
 ├── guide.md                # 使用指南
 └── rules.md                # 规则参考
