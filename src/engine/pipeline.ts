@@ -1,4 +1,5 @@
 import type * as t from "@babel/types";
+import traversePkg from "@babel/traverse";
 import { AnalysisContext, type AnalysisProviders } from "../analysis/index.js";
 import type { Fingerprint } from "../profile.js";
 import {
@@ -9,6 +10,8 @@ import {
   type RuleDiagnosticInput,
   type RulePhase,
 } from "./rule.js";
+
+const traverse = traversePkg.default || traversePkg;
 
 export interface RuleError {
   rule: string;
@@ -38,6 +41,24 @@ export interface PipelineResult {
   errors: RuleError[];
   diagnostics: RuleDiagnostic[];
   ruleRuns: RuleRun[];
+}
+
+/**
+ * 重建整棵树的 Babel 作用域快照。
+ *
+ * 依赖引用集合的规则（如去平坦化、对象属性合并）在 clone 型改写之后
+ * 会读到指向已废弃节点的过期引用。crawl 从 Program 作用域整体重扫，
+ * 让 binding.path 与 binding.referencePaths 重新对齐当前 AST。
+ */
+function refreshScopes(ast: t.File): void {
+  traverse(ast, {
+    Program: {
+      enter(path) {
+        path.scope.crawl();
+        path.stop();
+      },
+    },
+  });
 }
 
 function scheduleRules(rules: readonly Rule[]): Rule[] {
@@ -90,6 +111,7 @@ export function runPipeline(ast: t.File, options: PipelineOptions): PipelineResu
       activeRule = rule;
       activeRound = round;
       try {
+        if (rule.requiresFreshScope) refreshScopes(ast);
         const changes = rule.apply(context);
         if (!Number.isInteger(changes) || changes < 0) {
           throw new Error(`rule ${rule.id} returned invalid change count: ${String(changes)}`);

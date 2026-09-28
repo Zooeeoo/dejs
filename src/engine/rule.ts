@@ -41,6 +41,17 @@ export interface RuleContext {
 export interface Rule {
   id: string;
   phase: RulePhase;
+  /**
+   * 是否在本次执行前重建 Babel 作用域快照。
+   *
+   * 规则链中任何 clone 型改写（例如 foldConditions 用 cloneNode 替换保留
+   * 分支）都会让 binding.referencePaths 里残留指向已废弃节点的引用，使
+   * “引用是否都在某节点之下”“变量是否还被引用”这类判定失真。声明此选项
+   * 的规则会在 apply 之前由流水线统一刷新整棵树的绑定与引用。
+   *
+   * 成本为一次全树遍历，只给确实依赖引用集合的规则开启。
+   */
+  requiresFreshScope?: boolean;
   /** 返回本次执行提交的 AST 变换数量。 */
   apply(context: RuleContext): number;
 }

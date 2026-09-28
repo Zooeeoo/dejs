@@ -190,3 +190,38 @@ export function getMemberName(node: t.MemberExpression): string | null {
   if (node.computed && t.isStringLiteral(node.property)) return node.property.value;
   return null;
 }
+
+/** 不修改接收者、不触发用户回调的内建方法名。 */
+const pureBuiltinMethods = new Set([
+  "charAt", "charCodeAt", "codePointAt", "concat", "endsWith", "includes",
+  "indexOf", "join", "lastIndexOf", "padEnd", "padStart", "repeat",
+  "slice", "split", "startsWith", "substr", "substring",
+  "toLowerCase", "toUpperCase", "trim", "trimEnd", "trimStart",
+]);
+
+/**
+ * 判断是否属于"内建非变异方法调用"。
+ *
+ * 与 {@link isPureExpression} 的区别：后者把一切调用都视为有副作用，
+ * 用于表达式复制等保守场景；本函数额外放行 `"a|b".split("|")`、
+ * `list.slice(0, 2)` 这类不会修改接收者、不会触发用户回调的内建调用，
+ * 且要求接收者与全部实参本身都是纯表达式。
+ *
+ * 供"删除未引用绑定时能否丢弃初始值"这类场景使用，避免把明显的
+ * 无副作用初始化表达式误判为不可删除。接收者若被替换成带副作用的自定义
+ * 实现，判定会偏乐观，这是该函数的已知边界。
+ *
+ * @param node - 待检查的 Babel 节点
+ * @returns true 表示该调用可视为无副作用
+ */
+export function isPureBuiltinCall(node: t.Node | null | undefined): boolean {
+  if (!node || !t.isCallExpression(node)) return false;
+  const callee = node.callee;
+  if (!t.isMemberExpression(callee)) return false;
+  const name = getMemberName(callee);
+  if (name === null || !pureBuiltinMethods.has(name)) return false;
+  if (node.arguments.some((argument) => t.isSpreadElement(argument) || !isPureExpression(argument))) {
+    return false;
+  }
+  return isPureExpression(callee.object);
+}

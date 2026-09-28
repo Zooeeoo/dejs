@@ -5,9 +5,17 @@ import { defineRule } from "../../engine/index.js";
 
 const traverse = traversePkg.default || traversePkg;
 
+/**
+ * 对象属性合并规则。
+ *
+ * 把 `obj.k = v` 形式的分散赋值收敛回对象字面量，并删除对应赋值语句。
+ * 遍历的是 binding.referencePaths，过期引用会让它对着已废弃节点做改写，
+ * 因此要求流水线先刷新作用域快照。
+ */
 export const mergeObjectProperties = defineRule({
   id: "decode.object-properties",
   phase: "decode",
+  requiresFreshScope: true,
   apply(context) {
     let changes = 0;
     traverse(context.ast, {

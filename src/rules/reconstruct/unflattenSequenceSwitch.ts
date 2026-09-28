@@ -17,9 +17,20 @@ function staticTrue(node: t.Expression): boolean {
     (t.isArrayExpression(node.argument.argument) || t.isObjectExpression(node.argument.argument));
 }
 
+/**
+ * 控制流平坦化还原规则。
+ *
+ * 把 `while (!![]) { switch (seq[i++]) { case '0': ...; continue; } }`
+ * 还原为顺序语句，并在调度表变量只服务于该分发器时回收其声明。
+ *
+ * “只服务于分发器”的判定依赖 binding.referencePaths，因此必须要求
+ * 流水线刷新作用域快照：上游 clone 型改写（foldConditions）会在引用集合里
+ * 留下指向已废弃节点的过期引用，使判定永远为假、声明无法回收。
+ */
 export const unflattenSequenceSwitch = defineRule({
   id: "reconstruct.sequence-switch",
   phase: "reconstruct",
+  requiresFreshScope: true,
   apply(context) {
     const sequences = new Map<t.Node, SequenceInfo>();
     traverse(context.ast, {
