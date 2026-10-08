@@ -2,6 +2,8 @@ import * as t from "@babel/types";
 import type { NodePath } from "@babel/traverse";
 import type { Fingerprint } from "../profile.js";
 import { evaluateLiteral, getMemberName } from "../util.js";
+import { initializedBefore, unmodifiedObject, resolvesToTarget, hasDynamicScope } from "./bindings.js";
+import { canDiscard } from "./effects.js";
 
 /** 静态原始值：字符串、数字、布尔或 null。 */
 export type StaticPrimitive = string | number | boolean | null;
@@ -66,33 +68,18 @@ export interface AnalysisProviders {
  * @param value - 待检查的值
  * @returns true 表示该值可作为 StaticValue 使用
  */
-function isStaticValue(value: unknown): value is StaticValue {
+function isStaticValue(value: unknown, visiting = new Set<object>()): value is StaticValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return true;
   if (typeof value === "number") return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(isStaticValue);
-  if (typeof value !== "object") return false;
-  return Object.values(value).every(isStaticValue);
-}
-
-/**
- * 判断标识符路径是否最终指向指纹中的解密目标。
- *
- * 沿着常量绑定链向上追溯（如 `a = b; b = decryptTarget`），
- * 遇到非常量绑定、循环引用或非变量声明时停止。
- *
- * @param path - 标识符路径
- * @param target - 解密目标的标识符名
- * @param seen - 已访问节点集合，防止循环
- * @returns true 表示该标识符解析到 target
- */
-function resolvesToTarget(path: NodePath, target: string, seen = new Set<t.Node>()): boolean {
-  if (!path.isIdentifier()) return false;
-  if (path.node.name === target) return true;
-  const binding = path.scope.getBinding(path.node.name);
-  if (!binding || seen.has(binding.path.node) || !binding.path.isVariableDeclarator()) return false;
-  seen.add(binding.path.node);
-  const init = binding.path.get("init");
-  return !Array.isArray(init) && !!init.node && resolvesToTarget(init as NodePath, target, seen);
+  if (typeof value !== "object" || visiting.has(value)) return false;
+  if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype &&
+      Object.getPrototypeOf(value) !== null) return false;
+  visiting.add(value);
+  try {
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    return Object.values(descriptors).every((descriptor) =>
+      "value" in descriptor && isStaticValue(descriptor.value, visiting));
+  } finally { visiting.delete(value); }
 }
 
 /**
@@ -148,7 +135,7 @@ const collectionResolver: ValueResolver = {
     }
 
     if (!path.isObjectExpression()) return null;
-    const value: { [key: string]: StaticValue } = {};
+    const value: { [key: string]: StaticValue } = Object.create(null);
     for (const property of path.get("properties")) {
       if (!property.isObjectProperty()) return null;
       const key = property.node.computed
@@ -163,7 +150,7 @@ const collectionResolver: ValueResolver = {
           name = String(resolvedKey.value);
         }
       }
-      if (name === null) return null;
+      if (name === null || (!property.node.computed && name === "__proto__")) return null;
       const propertyValue = property.get("value");
       if (Array.isArray(propertyValue)) return null;
       const resolvedValue = context.resolve(propertyValue as NodePath);
@@ -201,11 +188,13 @@ const bindingResolver: ValueResolver = {
   resolve(path, context) {
     if (!path.isIdentifier()) return null;
     const binding = path.scope.getBinding(path.node.name);
-    if (!binding?.constant || !binding.path.isVariableDeclarator()) return null;
+    if (!binding || !initializedBefore(binding, path) || hasDynamicScope(path)) return null;
     const init = binding.path.get("init");
     if (Array.isArray(init) || !init.node) return null;
     const result = context.resolve(init as NodePath);
-    return result.confident ? { value: result.value } : null;
+    if (!result.confident) return null;
+    if (result.value && typeof result.value === "object" && !unmodifiedObject(binding)) return null;
+    return { value: result.value };
   },
 };
 
@@ -308,7 +297,7 @@ const fingerprintDecryptResolver: ValueResolver = {
     if (Array.isArray(callee) || !resolvesToTarget(callee as NodePath, decryptTargetName)) return null;
     const values: Array<string | number> = [];
     for (const argument of path.get("arguments")) {
-      if (argument.isSpreadElement()) return null;
+      if (argument.isSpreadElement() || !canDiscard(argument)) return null;
       const result = context.resolve(argument as NodePath);
       if (!result.confident || (typeof result.value !== "string" && typeof result.value !== "number")) return null;
       values.push(result.value);
@@ -341,7 +330,7 @@ const builtInResolvers: readonly ValueResolver[] = [
  * - 递归保护：resolving Set 记录正在解析的节点，重复进入即判定
  *   为不可解析，避免 `const a = b; const b = a;` 这类循环引用
  *   导致无限递归。
- * - 失效缓存：AST 被规则改写后调用 invalidate 清空状态，下一轮重新解析。
+ * - 递归状态清理：目前不缓存求值结果，每次 resolve 都重新分析。
  *
  * resolver 链的组合能力依赖此类的递归调度：每个 resolver 可以通过
  * context.resolve 触发整条链重新尝试，从而把 “binding → collection →

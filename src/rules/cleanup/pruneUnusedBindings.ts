@@ -1,39 +1,37 @@
 import traversePkg from "@babel/traverse";
-import type { NodePath } from "@babel/traverse";
-import type * as t from "@babel/types";
+import type { Scope } from "@babel/traverse";
 import { defineRule } from "../../engine/index.js";
-import { isPureBuiltinCall, isPureExpression } from "../../util.js";
+import { canDiscard } from "../../analysis/effects.js";
+import { hasDynamicScope } from "../../analysis/bindings.js";
 
 const traverse = traversePkg.default || traversePkg;
 
-/**
- * 未引用绑定清理规则。
- *
- * 只删除可以安全丢弃的声明：函数声明，以及初始值为空 / 纯表达式 /
- * 内建非变异调用的变量。函数声明改写了 AST 的规则若残留过期绑定，
- * 依赖引用集合的规则可能漏删，这里是最后一道兜底。
- */
+/** Keep write-only bindings and destructuring declarations unless fully analyzed. */
 export const pruneUnusedBindings = defineRule({
   id: "cleanup.unused-bindings",
   phase: "cleanup",
+  requiresFreshScope: true,
   apply(context) {
     let changes = 0;
-    const removable = (declarator: t.VariableDeclarator) =>
-      !declarator.init || isPureExpression(declarator.init) || isPureBuiltinCall(declarator.init);
-    const clean = (scope: any) => {
+    const clean = (scope: Scope) => {
+      if (hasDynamicScope(scope.path)) return;
       let scopeChanged = true;
       while (scopeChanged) {
         scopeChanged = false;
         scope.crawl();
-        for (const binding of Object.values(scope.bindings) as any[]) {
-          if (binding.referenced) continue;
-          const path = binding.path as NodePath;
+        for (const binding of Object.values(scope.bindings)) {
+          if (binding.referenced || binding.constantViolations.length) continue;
+          const path = binding.path;
           if (path.removed) continue;
-          if (path.isFunctionDeclaration() || (path.isVariableDeclarator() && removable(path.node))) {
+          if (path.isFunctionDeclaration()) {
             path.remove();
-            changes++;
-            scopeChanged = true;
-          }
+          } else if (path.isVariableDeclarator() && path.get("id").isIdentifier()) {
+            const init = path.get("init");
+            if (init.node && !canDiscard(init)) continue;
+            path.remove();
+          } else continue;
+          changes++;
+          scopeChanged = true;
         }
       }
     };

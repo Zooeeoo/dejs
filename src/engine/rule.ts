@@ -35,6 +35,14 @@ export interface RuleContext {
   ast: t.File;
   fingerprint: Fingerprint;
   analysis: AnalysisContext;
+  /**
+   * 原始源码文本。
+   *
+   * 供依赖"源码原文"的规则使用：`Function.prototype.toString()` 返回的是函数在
+   * 文件里的原始书写文本，反混淆一旦改写结构就再也取不回来，必须在改写前用
+   * 它取值（见 `normalize.function-source`）。未提供时规则自行放弃。
+   */
+  source?: string;
   report(diagnostic: RuleDiagnosticInput): void;
 }
 
@@ -49,7 +57,7 @@ export interface Rule {
    * “引用是否都在某节点之下”“变量是否还被引用”这类判定失真。声明此选项
    * 的规则会在 apply 之前由流水线统一刷新整棵树的绑定与引用。
    *
-   * 成本为一次全树遍历，只给确实依赖引用集合的规则开启。
+   * 成本包含路径缓存清理与全树作用域重建，只给依赖绑定的规则开启。
    */
   requiresFreshScope?: boolean;
   /** 返回本次执行提交的 AST 变换数量。 */
@@ -71,6 +79,7 @@ export interface NodeRuleDefinition<Node extends t.Node, Analysis> {
   phase: RulePhase;
   /** Babel 节点类型或 visitor alias。 */
   nodeTypes: string | readonly string[];
+  requiresFreshScope?: boolean;
   analyze(path: NodePath<Node>, context: RuleContext): Analysis | null;
   validate?(analysis: Analysis, path: NodePath<Node>, context: RuleContext): ValidationResult;
   rewrite(analysis: Analysis, path: NodePath<Node>, context: RuleContext): void;
@@ -89,6 +98,7 @@ export function defineNodeRule<Node extends t.Node, Analysis>(
   return defineRule({
     id: definition.id,
     phase: definition.phase,
+    requiresFreshScope: definition.requiresFreshScope,
     apply(context) {
       let changes = 0;
       const visit = (path: NodePath<Node>) => {

@@ -23,6 +23,7 @@ import { literalFromValue } from "../../util.js";
 export const foldKnownCalls = defineNodeRule<t.CallExpression, t.Expression>({
   id: "decode.known-calls",
   phase: "decode",
+  requiresFreshScope: true,
   nodeTypes: "CallExpression",
   analyze(path, context) {
     const result = context.analysis.values.resolve(path);

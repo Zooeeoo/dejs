@@ -1,4 +1,4 @@
-import type * as t from "@babel/types";
+import * as t from "@babel/types";
 import traversePkg from "@babel/traverse";
 import { AnalysisContext, type AnalysisProviders } from "../analysis/index.js";
 import type { Fingerprint } from "../profile.js";
@@ -29,6 +29,8 @@ export interface PipelineOptions {
   rules: readonly Rule[];
   fingerprint?: Fingerprint;
   providers?: AnalysisProviders;
+  /** 原始源码文本，透传给需要读取源码原文的规则。 */
+  source?: string;
   maxRounds?: number;
   onError?: (error: RuleError) => void;
   onDiagnostic?: (diagnostic: RuleDiagnostic) => void;
@@ -51,6 +53,10 @@ export interface PipelineResult {
  * 让 binding.path 与 binding.referencePaths 重新对齐当前 AST。
  */
 function refreshScopes(ast: t.File): void {
+  t.traverseFast(ast, (node) => {
+    traverse.cache.path.delete(node);
+    traverse.cache.scope.delete(node);
+  });
   traverse(ast, {
     Program: {
       enter(path) {
@@ -80,6 +86,7 @@ function scheduleRules(rules: readonly Rule[]): Rule[] {
 export function runPipeline(ast: t.File, options: PipelineOptions): PipelineResult {
   const rules = scheduleRules(options.rules);
   const maxRounds = options.maxRounds ?? 20;
+  if (!Number.isSafeInteger(maxRounds) || maxRounds < 1) throw new Error("maxRounds must be a positive integer");
   const errors: RuleError[] = [];
   const diagnostics: RuleDiagnostic[] = [];
   const ruleRuns: RuleRun[] = [];
@@ -99,15 +106,25 @@ export function runPipeline(ast: t.File, options: PipelineOptions): PipelineResu
     diagnostics.push(diagnostic);
     options.onDiagnostic?.(diagnostic);
   };
-  const context: RuleContext = { ast, fingerprint, analysis, report };
+  const context: RuleContext = {
+    ast,
+    fingerprint,
+    analysis,
+    source: options.source,
+    report,
+  };
 
   let changed = false;
   let round = 0;
   let roundChanged = true;
+  const failedRules = new Set<string>();
   while (roundChanged && round < maxRounds) {
     round++;
     roundChanged = false;
     for (const rule of rules) {
+      if (failedRules.has(rule.id)) continue;
+      const snapshot = structuredClone(ast);
+      const diagnosticCount = diagnostics.length;
       activeRule = rule;
       activeRound = round;
       try {
@@ -116,6 +133,9 @@ export function runPipeline(ast: t.File, options: PipelineOptions): PipelineResu
         if (!Number.isInteger(changes) || changes < 0) {
           throw new Error(`rule ${rule.id} returned invalid change count: ${String(changes)}`);
         }
+        if (changes === 0 && !t.isNodesEquivalent(ast, snapshot)) {
+          throw new Error("rule changed AST structure without reporting a change");
+        }
         ruleRuns.push({ rule: rule.id, phase: rule.phase, round, changes });
         if (changes > 0) {
           changed = true;
@@ -123,6 +143,12 @@ export function runPipeline(ast: t.File, options: PipelineOptions): PipelineResu
           analysis.invalidate();
         }
       } catch (error) {
+        for (const key of Object.keys(ast)) delete (ast as unknown as Record<string, unknown>)[key];
+        Object.assign(ast, snapshot);
+        diagnostics.length = diagnosticCount;
+        failedRules.add(rule.id);
+        analysis.invalidate();
+        refreshScopes(ast);
         const ruleError = { rule: rule.id, error };
         errors.push(ruleError);
         ruleRuns.push({ rule: rule.id, phase: rule.phase, round, changes: 0 });
@@ -131,5 +157,5 @@ export function runPipeline(ast: t.File, options: PipelineOptions): PipelineResu
     }
   }
 
-  return { changed, stable: !roundChanged, rounds: round, errors, diagnostics, ruleRuns };
+  return { changed, stable: !roundChanged && errors.length === 0, rounds: round, errors, diagnostics, ruleRuns };
 }

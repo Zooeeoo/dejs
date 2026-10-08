@@ -2,7 +2,9 @@ import * as t from "@babel/types";
 import traversePkg from "@babel/traverse";
 import type { NodePath } from "@babel/traverse";
 import { defineRule } from "../../engine/index.js";
-import { getMemberName, isPureExpression } from "../../util.js";
+import { getMemberName } from "../../util.js";
+import { initializedBefore, unmodifiedObject, isWriteTarget } from "../../analysis/bindings.js";
+import { canRepeat } from "../../analysis/effects.js";
 
 const traverse = traversePkg.default || traversePkg;
 
@@ -20,24 +22,19 @@ interface LiteralProperty {
 type HelperProperty = InlineFunction | LiteralProperty;
 type HelperMap = Map<string, HelperProperty>;
 
-function isWriteTarget(path: NodePath<t.MemberExpression>): boolean {
-  const parent = path.parentPath;
-  return (parent.isAssignmentExpression() && path.parentKey === "left") ||
-    (parent.isUpdateExpression() && path.parentKey === "argument") ||
-    ((parent.isForInStatement() || parent.isForOfStatement()) && path.parentKey === "left");
-}
 
 function safeReturn(expression: t.Expression, params: string[]): boolean {
   const names = new Set(params);
   const used = new Set<string>();
   const visit = (node: t.Node): boolean => {
     if (t.isIdentifier(node)) {
-      if (names.has(node.name)) used.add(node.name);
+      if (!names.has(node.name)) return false;
+      used.add(node.name);
       return true;
     }
     if (t.isStringLiteral(node) || t.isNumericLiteral(node) || t.isBooleanLiteral(node) || t.isNullLiteral(node)) return true;
     if (t.isBinaryExpression(node) || t.isLogicalExpression(node)) return visit(node.left) && visit(node.right);
-    if (t.isUnaryExpression(node)) return visit(node.argument);
+    if (t.isUnaryExpression(node)) return node.operator !== "delete" && visit(node.argument);
     if (t.isCallExpression(node)) return visit(node.callee) && node.arguments.every((argument) => !t.isSpreadElement(argument) && visit(argument));
     if (t.isMemberExpression(node)) return visit(node.object) && (!node.computed || visit(node.property));
     return false;
@@ -47,6 +44,7 @@ function safeReturn(expression: t.Expression, params: string[]): boolean {
 
 function readFunction(value: t.Node): InlineFunction | null {
   if (!t.isFunctionExpression(value) && !t.isArrowFunctionExpression(value)) return null;
+  if (value.async || (t.isFunctionExpression(value) && value.generator)) return null;
   const params: string[] = [];
   for (const param of value.params) {
     if (!t.isIdentifier(param)) return null;
@@ -61,7 +59,7 @@ function readFunction(value: t.Node): InlineFunction | null {
     if (!t.isReturnStatement(last) || !last.argument) return null;
     result = last.argument;
     for (const statement of body.slice(0, -1)) {
-      if (t.isFunctionDeclaration(statement)) continue;
+      if (t.isFunctionDeclaration(statement)) return null;
       if (t.isExpressionStatement(statement) && t.isStringLiteral(statement.expression) && statement.expression.value === "use strict") continue;
       return null;
     }
@@ -74,11 +72,11 @@ function readFunction(value: t.Node): InlineFunction | null {
 function readHelper(init: t.ObjectExpression): HelperMap {
   const helper = new Map<string, HelperProperty>();
   for (const property of init.properties) {
-    if (!t.isObjectProperty(property)) continue;
+    if (!t.isObjectProperty(property)) return new Map();
     const name = !property.computed && t.isIdentifier(property.key)
       ? property.key.name
       : t.isStringLiteral(property.key) ? property.key.value : null;
-    if (!name) continue;
+    if (name === null || name === "__proto__" || helper.has(name)) return new Map();
     const fn = readFunction(property.value);
     if (fn) helper.set(name, fn);
     else if (t.isStringLiteral(property.value) || t.isNumericLiteral(property.value) || t.isBooleanLiteral(property.value) || t.isNullLiteral(property.value)) {
@@ -88,22 +86,6 @@ function readHelper(init: t.ObjectExpression): HelperMap {
   return helper;
 }
 
-function countUses(node: t.Node, names: Set<string>, result = new Map<string, number>()): Map<string, number> {
-  if (t.isIdentifier(node)) {
-    if (names.has(node.name)) result.set(node.name, (result.get(node.name) ?? 0) + 1);
-  } else if (t.isBinaryExpression(node) || t.isLogicalExpression(node)) {
-    countUses(node.left, names, result);
-    countUses(node.right, names, result);
-  } else if (t.isUnaryExpression(node)) countUses(node.argument, names, result);
-  else if (t.isCallExpression(node)) {
-    countUses(node.callee, names, result);
-    for (const argument of node.arguments) if (!t.isSpreadElement(argument)) countUses(argument, names, result);
-  } else if (t.isMemberExpression(node)) {
-    countUses(node.object, names, result);
-    if (node.computed) countUses(node.property, names, result);
-  }
-  return result;
-}
 
 function substitute(node: t.Node, replacements: Map<string, t.Expression>): t.Expression | null {
   if (t.isIdentifier(node)) return t.cloneNode(replacements.get(node.name) ?? node, true) as t.Expression;
@@ -143,6 +125,7 @@ function substitute(node: t.Node, replacements: Map<string, t.Expression>): t.Ex
 export const inlineObjectHelpers = defineRule({
   id: "inline.object-helpers",
   phase: "inline",
+  requiresFreshScope: true,
   apply(context) {
     const helpers = new Map<t.Node, HelperMap>();
     traverse(context.ast, {
@@ -153,7 +136,10 @@ export const inlineObjectHelpers = defineRule({
           if (!binding) return;
           if (t.isObjectExpression(path.node.init)) {
             const helper = readHelper(path.node.init);
-            if (helper.size) helpers.set(binding.path.node, helper);
+            if (helper.size && unmodifiedObject(binding, (member) => {
+              const name = getMemberName(member.node);
+              return name !== null && helper.get(name)?.kind === "function";
+            })) helpers.set(binding.path.node, helper);
           }
         },
       },
@@ -165,7 +151,11 @@ export const inlineObjectHelpers = defineRule({
           const binding = path.scope.getBinding(path.node.id.name);
           const source = path.scope.getBinding(path.node.init.name);
           const helper = source ? helpers.get(source.path.node) : undefined;
-          if (binding && helper) helpers.set(binding.path.node, helper);
+          if (binding && source && helper && initializedBefore(source, path.get("init") as NodePath<t.Identifier>) &&
+              unmodifiedObject(binding, (member) => {
+                const name = getMemberName(member.node);
+                return name !== null && helper.get(name)?.kind === "function";
+              })) helpers.set(binding.path.node, helper);
         },
       },
     });
@@ -176,16 +166,13 @@ export const inlineObjectHelpers = defineRule({
         exit(path) {
           if (!t.isMemberExpression(path.node.callee) || !t.isIdentifier(path.node.callee.object)) return;
           const binding = path.scope.getBinding(path.node.callee.object.name);
-          const helper = binding ? helpers.get(binding.path.node) : undefined;
+          const helper = binding && initializedBefore(binding, path) ? helpers.get(binding.path.node) : undefined;
           const name = getMemberName(path.node.callee);
           const property = name && helper?.get(name);
           if (!property || property.kind !== "function") return;
           const args = path.node.arguments;
           if (args.length !== property.params.length || args.some(t.isSpreadElement)) return;
-          const uses = countUses(property.result, new Set(property.params));
-          for (const [param, count] of uses) {
-            if (count > 1 && !isPureExpression(args[property.params.indexOf(param)])) return;
-          }
+          if (path.get("arguments").some((argument) => !canRepeat(argument))) return;
           const replacements = new Map(property.params.map((param, index) => [param, args[index] as t.Expression]));
           const replacement = substitute(property.result, replacements);
           if (!replacement) return;
@@ -197,7 +184,7 @@ export const inlineObjectHelpers = defineRule({
         exit(path) {
           if (!t.isIdentifier(path.node.object)) return;
           const binding = path.scope.getBinding(path.node.object.name);
-          const helper = binding ? helpers.get(binding.path.node) : undefined;
+          const helper = binding && initializedBefore(binding, path) ? helpers.get(binding.path.node) : undefined;
           const name = getMemberName(path.node);
           const property = name && helper?.get(name);
           if (!property || property.kind !== "literal") return;

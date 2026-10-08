@@ -34,7 +34,7 @@ export function compressJavaScript(source: string): string {
 export function literalFromValue(value: unknown): t.Expression {
   if (typeof value === "string") return t.stringLiteral(value);
   if (typeof value === "number" && Number.isFinite(value)) {
-    return t.numericLiteral(value);
+    return Object.is(value, -0) ? t.unaryExpression("-", t.numericLiteral(0)) : t.numericLiteral(value);
   }
   if (typeof value === "boolean") return t.booleanLiteral(value);
   if (value === null) return t.nullLiteral();
@@ -113,17 +113,17 @@ export function evaluateLiteral(
     const left = evaluateLiteral(node.left);
     if (!left.confident) return { confident: false };
     if (node.operator === "&&") {
-      if (!left.value) return { confident: true, value: false };
+      if (!left.value) return { confident: true, value: left.value };
       const right = evaluateLiteral(node.right);
       return right.confident
-        ? { confident: true, value: !!right.value }
+        ? { confident: true, value: right.value }
         : { confident: false };
     }
     if (node.operator === "||") {
-      if (left.value) return { confident: true, value: true };
+      if (left.value) return { confident: true, value: left.value };
       const right = evaluateLiteral(node.right);
       return right.confident
-        ? { confident: true, value: !!right.value }
+        ? { confident: true, value: right.value }
         : { confident: false };
     }
   }
@@ -134,8 +134,8 @@ export function evaluateLiteral(
 /**
  * 判断表达式是否无副作用（pure）。
  *
- * 纯表达式可以安全地被删除、复制或内联而不影响程序行为。
- * 递归检查标识符、字面量、一元 / 二元 / 逻辑 / 条件 / 序列 /
+ * 仅用于语法级删除判断；复制和移动还需要绑定、时机及对象身份检查。
+ * 标识符由 analysis/effects 的作用域检查处理；这里检查字面量与
  * 数组 / 对象 / 模板字面量等节点；遇到函数表达式视为纯（不调用）。
  *
  * @param node - 待检查的 Babel 节点，null / undefined 视为纯
@@ -144,9 +144,6 @@ export function evaluateLiteral(
 export function isPureExpression(node: t.Node | null | undefined): boolean {
   if (!node) return true;
   if (
-    t.isIdentifier(node) ||
-    t.isThisExpression(node) ||
-    t.isSuper(node) ||
     t.isStringLiteral(node) ||
     t.isNumericLiteral(node) ||
     t.isBooleanLiteral(node) ||
@@ -154,10 +151,7 @@ export function isPureExpression(node: t.Node | null | undefined): boolean {
     t.isRegExpLiteral(node)
   ) return true;
   if (t.isFunctionExpression(node) || t.isArrowFunctionExpression(node)) return true;
-  if (t.isUnaryExpression(node)) return node.operator !== "delete" && isPureExpression(node.argument);
-  if (t.isBinaryExpression(node) || t.isLogicalExpression(node)) {
-    return isPureExpression(node.left) && isPureExpression(node.right);
-  }
+  if (t.isUnaryExpression(node) || t.isBinaryExpression(node) || t.isLogicalExpression(node)) return evaluateLiteral(node).confident;
   if (t.isConditionalExpression(node)) {
     return isPureExpression(node.test) && isPureExpression(node.consequent) && isPureExpression(node.alternate);
   }
@@ -168,11 +162,11 @@ export function isPureExpression(node: t.Node | null | undefined): boolean {
   if (t.isObjectExpression(node)) {
     return node.properties.every((property) =>
       t.isObjectProperty(property) &&
-      (!property.computed || isPureExpression(property.key)) &&
+      (!property.computed || evaluateLiteral(property.key).confident) &&
       isPureExpression(property.value),
     );
   }
-  if (t.isTemplateLiteral(node)) return node.expressions.every(isPureExpression);
+  if (t.isTemplateLiteral(node)) return node.expressions.every((expression) => evaluateLiteral(expression).confident);
   return false;
 }
 
@@ -187,7 +181,7 @@ export function isPureExpression(node: t.Node | null | undefined): boolean {
  */
 export function getMemberName(node: t.MemberExpression): string | null {
   if (!node.computed && t.isIdentifier(node.property)) return node.property.name;
-  if (node.computed && t.isStringLiteral(node.property)) return node.property.value;
+  if (node.computed && (t.isStringLiteral(node.property) || t.isNumericLiteral(node.property))) return String(node.property.value);
   return null;
 }
 
@@ -199,29 +193,21 @@ const pureBuiltinMethods = new Set([
   "toLowerCase", "toUpperCase", "trim", "trimEnd", "trimStart",
 ]);
 
-/**
- * 判断是否属于"内建非变异方法调用"。
- *
- * 与 {@link isPureExpression} 的区别：后者把一切调用都视为有副作用，
- * 用于表达式复制等保守场景；本函数额外放行 `"a|b".split("|")`、
- * `list.slice(0, 2)` 这类不会修改接收者、不会触发用户回调的内建调用，
- * 且要求接收者与全部实参本身都是纯表达式。
- *
- * 供"删除未引用绑定时能否丢弃初始值"这类场景使用，避免把明显的
- * 无副作用初始化表达式误判为不可删除。接收者若被替换成带副作用的自定义
- * 实现，判定会偏乐观，这是该函数的已知边界。
- *
- * @param node - 待检查的 Babel 节点
- * @returns true 表示该调用可视为无副作用
- */
+/** 字符串字面量上的确定内建调用；调用方另行检查程序是否修改原型。 */
 export function isPureBuiltinCall(node: t.Node | null | undefined): boolean {
-  if (!node || !t.isCallExpression(node)) return false;
-  const callee = node.callee;
-  if (!t.isMemberExpression(callee)) return false;
-  const name = getMemberName(callee);
-  if (name === null || !pureBuiltinMethods.has(name)) return false;
-  if (node.arguments.some((argument) => t.isSpreadElement(argument) || !isPureExpression(argument))) {
-    return false;
+  if (!node || !t.isCallExpression(node) || !t.isMemberExpression(node.callee)) return false;
+  const name = getMemberName(node.callee);
+  if (!name || !pureBuiltinMethods.has(name) || !t.isStringLiteral(node.callee.object)) return false;
+  const args: unknown[] = [];
+  for (const argument of node.arguments) {
+    if (t.isSpreadElement(argument)) return false;
+    const value = evaluateLiteral(argument);
+    if (!value.confident) return false;
+    args.push(value.value);
   }
-  return isPureExpression(callee.object);
+  try {
+    const method = (String.prototype as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
+    method.apply(node.callee.object.value, args);
+    return true;
+  } catch { return false; }
 }

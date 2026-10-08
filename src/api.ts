@@ -64,14 +64,23 @@ export function parseSource(source: string, options: Record<string, unknown> = {
 /**
  * 把 AST 生成回源码字符串。
  *
- * 默认保留注释、非紧凑输出。
+ * 默认保留注释、非紧凑输出，并以可读形式输出 Unicode：
+ * `@babel/generator` 走 jsesc 默认配置时会把所有非 ASCII 字符转义成
+ * `\uXXXX` / `\xXX`，使刚还原出来的中文文案（如"輕觸按鈕進行驗證"）
+ * 又变回不可读形式，与反混淆目标相悖。`jsescOption.minimal` 只转义
+ * 语法上必须转义的字符。调用方仍可通过 options 覆盖。
  *
  * @param ast - Babel File 节点
  * @param options - 透传给 @babel/generator 的额外选项
  * @returns 生成的源码字符串
  */
 export function generateSource(ast: t.File, options: Record<string, unknown> = {}): string {
-  return generate(ast, { comments: true, compact: false, ...options }).code;
+  return generate(ast, {
+    comments: true,
+    compact: false,
+    jsescOption: { minimal: true },
+    ...options,
+  }).code;
 }
 
 /**
@@ -97,6 +106,7 @@ export function deobfuscate(source: string, options: Options = {}): Result {
     rules: options.rules ?? profile.rules,
     fingerprint: { ...profile.fingerprint, ...options.fingerprint },
     providers,
+    source,
     maxRounds: options.maxRounds,
     onError: options.onError,
     onDiagnostic: options.onDiagnostic,
@@ -117,6 +127,9 @@ export function deobfuscate(source: string, options: Options = {}): Result {
  */
 export function deobfuscateFile(input: string, output: string, options: Options = {}): Result {
   const result = deobfuscate(fs.readFileSync(input, "utf8"), options);
+  if (result.errors.length || !result.stable) {
+    throw new Error("deobfuscation failed or did not converge; output was not written");
+  }
   fs.mkdirSync(path.dirname(output), { recursive: true });
   fs.writeFileSync(output, result.code, "utf8");
   return result;
