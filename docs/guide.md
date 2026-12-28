@@ -54,7 +54,7 @@ function deobfuscate(source: string, options?: Options): Result;
 | `code` | `string` | 反混淆后生成的 JS 源码，这是你最关心的 |
 | `ast` | `t.File` | 反混淆后的 Babel AST，如果你想继续分析 |
 | `changed` | `boolean` | 引擎有没有对代码做任何改动 |
-| `stable` | `boolean` | 引擎退出时，最后一轮是否已经没有变化了 |
+| `stable` | `boolean` | 是否无错误且已收敛 |
 | `rounds` | `number` | 一共执行了多少轮 |
 | `errors` | `RuleError[]` | 执行过程中捕获到的错误 |
 | `diagnostics` | `RuleDiagnostic[]` | 规则运行时输出的诊断信息 |
@@ -68,7 +68,7 @@ function deobfuscate(source: string, options?: Options): Result;
 function deobfuscateFile(input: string, output: string, options?: Options): Result;
 ```
 
-相当于是 `deobfuscate(readFile(input))` + `writeFile(output, result.code)` 的快捷方式。如果输出目录不存在会自动创建。
+相当于是 `deobfuscate(readFile(input))` + `writeFile(output, result.code)` 的快捷方式。如果输出目录不存在会自动创建。出现规则错误或未收敛时会抛错，并保留已有输出文件。
 
 ### `parseSource(source, options?)` 和 `generateSource(ast, options?)`
 
@@ -101,7 +101,7 @@ interface Options {
 
 ### maxRounds（最多跑几轮）
 
-默认 20 轮。大多数情况下代码在 5-10 轮内就稳定了。如果你碰到特别复杂的混淆，可以适当调大。设置为 1 就相当于只跑一遍规则。
+必须是正整数，默认 20 轮。大多数情况下代码在 5-10 轮内就稳定了。如果你碰到特别复杂的混淆，可以适当调大。设置为 1 就相当于只跑一遍规则。
 
 ### 规则优先级
 
@@ -126,7 +126,7 @@ const result = deobfuscate(source, {
 });
 ```
 
-引擎不会因为某条规则报错就停下来，它会跳过那条规则继续跑其他的，最后在 `result.errors` 里汇总所有错误。
+每条规则提交前保留 AST 快照。规则或诊断回调报错时回滚该规则，后续轮次不再执行它，其他规则继续运行。错误汇总在 result.errors 中，stable 为 false。结构改动必须准确计数。
 
 ## Profile 是什么
 
@@ -171,6 +171,9 @@ const extended = extendProfile(coreProfile, {
 | `decryptTargetName` | `string` | 真正的解密函数叫什么，引擎会追踪到这个函数的调用并就地展开 |
 | `decryptFn` | `(args) => string` | 解密函数的具体实现，引擎可以直接算出结果 |
 | `decryptWrapperMaxDepth` | `number` | 解密包装器的最大追踪层数（默认 20） |
+| runtimeTableNamespace | string | 可选的运行时表命名空间 |
+| runtimeTableExecution | "trusted" | 确认外壳可信、访问器纯且初始化后使用，才允许执行；默认不执行 |
+| runtimeTableTimeoutMs | number | 整个工厂与探测过程的期限，1–5000 毫秒 |
 
 举个具体例子：假设你知道某个混淆站的解密逻辑是 XOR 128，你可以这样做：
 
@@ -247,6 +250,23 @@ const myRule = defineRule({
   },
 });
 ```
+
+### 作用域快照（requiresFreshScope）
+
+规则里凡是用到 `binding.referencePaths` 或 `binding.referenced` 做判断的地方，都应该声明这个字段：
+
+```ts
+const myRule = defineRule({
+  id: "my-rule",
+  phase: "reconstruct",
+  requiresFreshScope: true,   // 执行前重建 Babel 作用域快照
+  apply(context) { ... },
+});
+```
+
+原因是规则链里任何 clone 型改写都会让引用集合失真：`simplify.conditions` 折叠 `if/else` 时用 `cloneNode` 复制保留分支，代码换了新一代节点，而 `binding.referencePaths` 里指向旧一代节点的引用不会被清掉。此后"这个变量还有没有人引用""这些引用是不是都在某个节点之下"这类判定会静默出错（Babel 的 `Binding.reference()` 只按 NodePath 对象去重，同一行代码的两代节点会各记一次）。
+
+声明之后，流水线先清理当前 AST 节点的路径和作用域缓存，再在 `apply` 之前从 Program 作用域整体重扫一次，让 `binding.path` 与 `binding.referencePaths` 重新对齐当前 AST。代价包含缓存清理与全树作用域重建，所以只给确实依赖引用集合的规则开启。
 
 ### 阶段说明
 
@@ -328,3 +348,9 @@ A: 先用默认的 `deobfuscate(source)` 跑一遍看效果。如果字符串还
 **Q: 跑了很久都没结束？**
 
 A: 默认 20 轮上限，不太可能超时慢。如果觉得慢，调小 `maxRounds`。如果代码在最后几轮还在疯狂变化，可能是有两条规则互相触发死循环——这时你需要自己配规则列表，把其中一条移掉。
+
+## 安全改写的范围
+
+静态绑定必须在使用前初始化。解密目标指向稳定的顶层绑定或未绑定的全局名，同名局部参数不会被当作目标。对象的绑定不变不等于成员不变，分析还检查成员写入、别名和逃逸。
+
+freezeFunctionSource 是可选规则，适用于已确认依赖原始源码指纹的目标。foldRuntimeTables 的子进程和 VM 用于限制资源，不是执行恶意代码的安全边界；显式启用前必须核验输入外壳。

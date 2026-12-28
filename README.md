@@ -8,7 +8,7 @@ JavaScript 反混淆工具库，将混淆后的 JS 代码还原为可读形式�
 
 ### 规则（Rule）
 
-规则是最小变换单元，每条规则处理一种特定的混淆变形。dejs 内置 9 条规则，分为 6 个阶段：
+规则是最小变换单元，每条规则处理一种特定的混淆变形。dejs 内置 13 条规则，分为 6 个阶段：
 
 ```
 normalize → decode → simplify → inline → reconstruct → cleanup
@@ -39,7 +39,12 @@ src/
 ├── profile.ts              # Profile / Fingerprint 类型和工厂函数
 ├── util.ts                 # 工具函数（求值、字面量构造、代码压缩等）
 ├── analysis/
-│   └── staticValues.ts     # 静态值分析服务，供规则查询表达式结果
+│   ├── staticValues.ts     # 静态值分析服务，供规则查询表达式结果
+│   ├── bindings.ts         # 初始化支配关系、稳定绑定与对象逃逸
+│   ├── effects.ts          # 丢弃与重复求值的安全检查
+│   ├── controlFlow.ts      # 声明提升和控制流安全检查
+│   ├── runtimeTables.ts    # 可信表工厂的受限执行
+│   └── runtimeTableAliases.ts # 按绑定和使用位置解析表别名
 ├── engine/
 │   ├── pipeline.ts         # 不动点流水线调度
 │   └── rule.ts             # 规则定义 API（defineRule / defineNodeRule）
@@ -67,4 +72,4 @@ docs/
 | 文档 | 内容 |
 |------|------|
 | [guide.md](./docs/guide.md) | 安装、API 用法、Options 详解、Profile 和 Fingerprint 使用、自定义规则开发 |
-| [rules.md](./docs/rules.md) | 全部 9 条规则的详细说明：处理的混淆类型、实现原理、示例 |
+| [rules.md](./docs/rules.md) | 全部 13 条规则的详细说明：处理的混淆类型、实现原理、示例 |

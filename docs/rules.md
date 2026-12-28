@@ -1,6 +1,6 @@
 # 规则参考
 
-dejs 内置 9 条规则，分为 6 个阶段，按顺序执行。每条规则针对一种特定的混淆变形。
+dejs 内置 13 条规则，分为 6 个阶段，按顺序执行。每条规则针对一种特定的混淆变形。
 
 ---
 
@@ -9,16 +9,20 @@ dejs 内置 9 条规则，分为 6 个阶段，按顺序执行。每条规则针
 | 规则 ID | 阶段 | 作用 |
 |---------|------|------|
 | `normalize.strings` | normalize | 清除 parser 附加的字符串元数据 |
+| `normalize.function-source` | normalize | 把 `X.toString()` 固化为原始源码文本，保住反篡改指纹 |
 | `decode.decrypt-wrappers` | decode | 沿作用域链追踪解密包装函数，展开为直接调用 |
 | `decode.known-calls` | decode | 将可静态求值的函数调用替换为计算结果 |
+| `decode.runtime-tables` | decode | 在受限子进程中执行可信表工厂，还原已验证的表访问 |
 | `decode.object-properties` | decode | 将分散的成员赋值收集回对象字面量 |
 | `simplify.constants` | simplify | 静态计算常量表达式 |
 | `simplify.conditions` | simplify | 静态求值条件表达式，移除死分支 |
 | `inline.object-helpers` | inline | 将工具对象的函数调用和属性引用就地展开 |
-| `reconstruct.sequence-switch` | reconstruct | 还原 `while(switch)` 控制流平坦化 |
+| `reconstruct.sequence-switch` | reconstruct | 还原 `while(switch)` 数组序列调度型平坦化 |
+| `reconstruct.integer-switch` | reconstruct | 还原 `for (; s !== N;) switch (s)` 整数状态机型平坦化 |
 | `cleanup.unused-bindings` | cleanup | 删除无引用的变量和函数声明 |
+| `cleanup.property-syntax` | cleanup | 把 `obj["x"]` / `{"x": 1}` 还原为 `obj.x` / `{x: 1}` |
 
-> 其中 6 条默认启用（`coreRules`）：`normalizeStrings`、`foldDecryptWrappers`、`foldKnownCalls`、`foldConstants`、`foldConditions`、`inlineObjectHelpers`。另外 3 条需手动加入规则列表：`mergeObjectProperties`（即 `decode.object-properties`）、`unflattenSequenceSwitch`、`pruneUnusedBindings`。这三条未命中特定混淆模式时代价较高，故默认不开启。
+> 6 条默认启用：normalizeStrings、foldDecryptWrappers、foldKnownCalls、foldConstants、foldConditions、inlineObjectHelpers。其余 7 条由 Profile 明确选择。函数源码冻结需要已验证的目标；运行时表执行还需要显式的可信代码开关。
 
 ---
 
@@ -49,6 +53,14 @@ var a = "Hello";
 ```
 
 **默认启用：** ✅
+
+---
+
+### normalize.function-source（函数源码冻结）
+
+将已验证的 f.toString() 替换为原始函数文本。要求 source 和节点位置可用，函数绑定稳定、初始化支配调用、函数未逃逸或覆盖 toString；动态作用域和可能修改函数原型的代码不转换。该规则仅供明确需要原始源码指纹的 Profile 使用，不在默认集内。
+
+**默认启用：** ❌
 
 ---
 
@@ -135,44 +147,25 @@ var b = "decrypted_value_b";
 
 ---
 
+### decode.runtime-tables（运行时表折叠）
+
+默认不执行输入源码。调用方确认外壳可信、访问器是纯映射、且初始化先于访问后，才设置 fingerprint.runtimeTableExecution 为 "trusted"。runtimeTableNamespace 可指定命名空间；runtimeTableTimeoutMs 为整个工厂和探测过程的期限，范围 1–5000 毫秒，默认 5000。
+
+工厂与探测在同一个有期限的子进程中执行，VM 不注入宿主构造器。子进程和 VM 是资源限制措施，不是执行恶意代码的安全边界。启动、求值、探测或超时失败时保留原代码。
+
+别名按绑定身份和使用位置解析。字符串调用折叠成字面量；引用网格只在封闭的比较及状态分发用途下编号，其他对象用途保留。同一对象跨访问器共享编号。规则保留外壳、别名初始化和数组变异操作，避免批量误删。
+
+实现分为运行时执行、别名分析和规则改写三个模块。
+
+**默认启用：** ❌
+
+---
+
 ### decode.object-properties（对象属性合并）
 
-**规则 ID：** `decode.object-properties`
+只合并对象声明后连续的独立初始化赋值。对象声明必须是语句列表中的单独声明；遇到其他语句、已有键、__proto__、动态键或不能安全提前求值的表达式时停止。
 
-**处理的混淆：**
-
-混淆器将对象属性拆分为声明和分散赋值，隐藏对象结构：
-
-```js
-var _0x = {};
-_0x.a = function() { ... };
-_0x.b = 123;
-_0x.c = "hello";
-```
-
-**实现原理：**
-
-1. 查找初始化为对象表达式（如 `{}` 或已有属性的字面量）的变量声明
-2. 扫描该变量绑定的所有引用路径，找出形如 `obj.prop = value` 或 `obj["prop"] = value` 的成员赋值
-3. 将收集到的属性追加入原对象字面量
-4. 删除原赋值语句，包括处理逗号表达式中的内联赋值
-
-**约束：**
-
-- 仅处理静态属性名（标识符或字符串字面量），不处理 `obj[expr] = value` 动态键
-- 仅处理简单赋值运算符 `=`，不处理 `+=` 等复合赋值
-
-**示例：**
-
-```js
-// 处理前
-var a = { x: 1 };
-a.y = 2;
-a.z = function() { return 3; };
-
-// 处理后
-var a = { x: 1, y: 2, z: function() { return 3; } };
-```
+序列表达式只删除实际已合并的前缀。不会跨过对象读写和调用，也不会合并 fn(o.a=value) 等嵌入式赋值。函数表达式可以延迟解析内部引用，类表达式和调用不提前求值。
 
 **默认启用：** ❌
 
@@ -184,47 +177,7 @@ var a = { x: 1, y: 2, z: function() { return 3; } };
 
 ### simplify.constants（常量折叠）
 
-**规则 ID：** `simplify.constants`
-
-**处理的混淆：**
-
-混淆代码中充斥大量可静态计算的冗余表达式，如 `1 + 2`、`!![]`、`"a" + "b"`，用于增加阅读难度。
-
-**实现原理：**
-
-1. 匹配 `BinaryExpression` 和 `UnaryExpression` 节点
-2. 分别对左右操作数调用 `evaluateLiteral` 做递归静态求值
-3. 求值成功则计算最终结果，生成对应字面量替换原节点
-
-**支持的运算符：**
-
-| 类别 | 运算符 |
-|------|--------|
-| 算术 | `+` `-` `*` `/` `%` |
-| 位运算 | `<<` `>>` `>>>` `\|` `&` `^` |
-| 一元 | `+` `-` `~` `!` |
-
-**不处理的情况：**
-
-- 比较运算符（`===`、`<` 等）：结果留给 `foldConditions` 在条件位置消费
-- 结果为非有限数字（如 `1/0`）：避免生成 `Infinity` 字面量
-- 操作数含变量：无法静态求值
-
-**示例：**
-
-```js
-// 处理前
-var a = 1 + 2 * 3;
-var b = !!"hello";
-var c = "aa" + "bb";
-var d = 4 | 2;
-
-// 处理后
-var a = 7;
-var b = true;
-var c = "aabb";
-var d = 6;
-```
+使用共用 evaluateLiteral 求值，规则决定允许替换的一元、算术和位运算节点。逻辑表达式遵循操作数返回值及短路语义，非有限结果保留原表达式，负零保持为 -0 并避免反复折叠。
 
 **默认启用：** ✅
 
@@ -232,36 +185,7 @@ var d = 6;
 
 ### simplify.conditions（条件折叠）
 
-**规则 ID：** `simplify.conditions`
-
-**处理的混淆：**
-
-混淆代码中充满基于常量测试的分支结构，如 `if (true) { ... } else { ... }`、`!![] ? a : b`，仅有一个分支可达。
-
-**实现原理：**
-
-1. 匹配 `IfStatement` 和 `ConditionalExpression` 节点
-2. 对 `test` 部分调用 `evaluateLiteral` 做静态求值
-3. 结果为真则保留 `consequent` 分支，为假则保留 `alternate` 分支
-4. 对于 `IfStatement`，若结果为假且无 `alternate`，整条语句移除
-
-保留分支使用 `cloneNode` 深拷贝后替换原节点，避免节点共享导致后续遍历重复处理。
-
-**示例：**
-
-```js
-// 处理前
-if (true) {
-  doA();
-} else {
-  doB();
-}
-var x = !![] ? 1 : 2;
-
-// 处理后
-doA();
-var x = 1;
-```
+折叠可直接求值的 if 和三元表达式。删除未选分支时保留提升到函数作用域的 var，包括解构绑定。包含块级函数声明时保守放弃，避免改变 Annex B 行为。
 
 **默认启用：** ✅
 
@@ -273,54 +197,9 @@ var x = 1;
 
 ### inline.object-helpers（工具对象内联）
 
-**规则 ID：** `inline.object-helpers`
+内联已验证的对象属性和简单返回表达式，兼容稳定的对象别名。初始化必须支配使用位置，对象及别名不得重赋值、写属性、删除属性或发生未分析的逃逸；spread 和无法验证的属性覆盖使规则放弃对象。
 
-**处理的混淆：**
-
-混淆器将工具函数和常量集中放入对象，通过成员访问间接调用：
-
-```js
-var _0x = {
-  add: function(a, b) { return a + b; },
-  VERSION: "1.0",
-};
-var c = _0x.add(1, 2);
-```
-
-**实现原理：**
-
-1. 扫描所有变量声明，收集初始值为对象字面量的绑定，并提取每个属性的值：
-   - 函数属性：记录参数列表和 return 表达式（函数体必须仅含一条 return）
-   - 字面量属性：记录值
-2. 遍历代码中对这些对象属性的成员调用（`obj.method(args)`）和成员访问（`obj.prop`）
-3. 对调用：验证参数数量匹配，且多引用参数对应的实参为纯表达式，然后代入替换
-4. 对访问：检查不为写目标（赋值左值、自增自减操作数、for-in/for-of 循环变量），直接替换为字面量
-
-**可内联的函数条件：**
-
-- 函数体仅有一条 `return` 语句（允许前置 `"use strict"` 和内部函数声明）
-- 返回值中使用了所有形参
-- 返回值表达式类型受限（字面量、标识符、一元/二元/逻辑运算、调用、成员访问）
-- 多引用参数的实参无副作用（`isPureExpression` 检查）
-
-**示例：**
-
-```js
-// 处理前
-var _0x = {
-  add: function(a, b) { return a + b; },
-  max: function(a, b) { return a > b ? a : b; },
-  KEY: "abc",
-};
-var r1 = _0x.add(x, y);
-var r2 = _0x.add(_0x.max(a, b), 1);
-var k = _0x.KEY;
-
-// 处理后
-var r1 = x + y;
-var r2 = (a > b ? a : b) + 1;
-var k = "abc";
-```
+函数必须是普通同步函数，返回表达式只引用形参，没有被丢弃的局部声明。实参必须可安全重复读取，保持副作用顺序、对象身份和调用接收者。不能确认时保留调用。
 
 **默认启用：** ✅
 
@@ -332,75 +211,19 @@ var k = "abc";
 
 ### reconstruct.sequence-switch（控制流平坦化还原）
 
-**规则 ID：** `reconstruct.sequence-switch`
+识别稳定的字符串或数字调度数组、从零开始的索引以及 while(true)、while(!![])、for(;;) 分发器。外层须包含 switch 和退出 break，选中的 case 以无标签 continue 结束，或最后一个 case 以 return 结束。
 
-**处理的混淆：**
+验证数组无变异或逃逸、索引无额外写操作，保持数字与字符串 case 的类型区别。保留每次索引递增，包括最后一次未命中的分发，并保留 return 和不可达 case 中提升的 var。带副作用的条件、非空 for 初始化、块级声明或无法分析的跳转不转换。
 
-控制流平坦化（Control Flow Flattening）将原始执行顺序编码为数组，外包 `while(true)` + `switch` 结构，通过数组索引驱动执行流：
+**默认启用：** ❌
 
-```js
-var _0x = ["2", "0", "1"];  // 执行序列：先 case "2"，再 case "0"，再 case "1"
-var _0y = 0;
-while (!![]) {
-  switch (_0x[_0y++]) {
-    case "0": doA(); continue;
-    case "1": doB(); continue;
-    case "2": doC(); continue;
-  }
-  break;
-}
-```
+---
 
-实际执行等价于 `doC(); doA(); doB();`。
+### reconstruct.integer-switch（整数状态机去平坦化）
 
-**实现原理：**
+识别数字初始化的状态变量与 while(state!==exit) 或 for(;state!==exit;) 的单个 switch。沿固定数字转移链展开，拒绝环、条件转移和缺少 break 的 fallthrough。
 
-1. 通过 `StaticValueService` 识别执行序列数组（字符串数组）
-2. 定位 `while` / `for` 中符合模式的 switch 结构：判别式为 `arr[i++]` 形式的成员表达式，计数器初始化为 0
-3. 按序列数组的顺序，依次取出每个 case 的 consequent
-4. 验证每个 case 末尾为 `continue`（最后一个允许 `return`），且中间不含 `break`/`continue`
-5. 将平直拼接后的语句块替换原 while/for + switch 整体
-6. 若序列数组仅在此 switch 中使用，一并删除
-
-**触发条件（需全部满足）：**
-
-- while 或 for 循环体内有一个 switch
-- switch 判别式为 `arr[index++]` 形式（成员表达式，computed，标识符对象，UpdateExpression `++` 属性）
-- 计数变量初始化为 `0`
-- 序列数组中每个元素在 switch case 中都有对应分支
-- 每个 case 末尾为 `continue`（最后一个可为 `return`）
-- 序列数组元素无重复
-
-**前置依赖：**
-
-- 若序列数组由字符串拼接或 split 生成，需 `StaticValueService` 的 collection resolver 识别
-- 若 case 值为加密字符串，需 `decode.known-calls` 先行解密
-
-**示例：**
-
-```js
-// 处理前
-var _0x = ["2", "0", "1"];
-var _0y = 0;
-while (!![]) {
-  switch (_0x[_0y++]) {
-    case "0":
-      x = x + 1;
-      continue;
-    case "1":
-      return x;
-    case "2":
-      x = 0;
-      continue;
-  }
-  break;
-}
-
-// 处理后
-x = 0;
-x = x + 1;
-return x;
-```
+状态存在额外读取时保留声明和赋值，否则可以删除专用调度状态。保留 return、throw 和不可达 case 中提升的 var。状态在分发器外被修改、for 初始化或更新非空、块级声明或无法分析的跳转不转换。
 
 **默认启用：** ❌
 
@@ -412,37 +235,60 @@ return x;
 
 ### cleanup.unused-bindings（死绑定清理）
 
-**规则 ID：** `cleanup.unused-bindings`
+只删除既没有读引用也没有写引用的声明，变量初始化必须可安全丢弃。解构声明和动态作用域中的绑定保留，避免丢失默认值、getter 或迭代行为。
+
+区分可丢弃与可重复求值；不删除未绑定标识符读取、对象强制转换、自定义方法调用或会抛错的调用。仅验证过的字符串字面量内建调用可删除，检测到原型修改时保留。
+
+**默认启用：** ❌
+
+---
+
+### cleanup.property-syntax（属性语法规范化）
+
+**规则 ID：** `cleanup.property-syntax`
 
 **处理的混淆：**
 
-经过前序规则处理后，遗留大量无引用的变量和函数声明。例如工具对象内联后原对象变量不再被引用，控制流还原后 while 计数器无人使用。
+混淆器把属性名一律写成字符串字面量，既是刻意的阅读干扰，也让「同一个属性」在 AST 上呈现出两种互不相干的形态，内联与合并规则需要额外兼容：
+
+```js
+Object["create"];            // → Object.create
+t["lib"] = {};               // → t.lib = {}
+{"extend": function () {}}   // → {extend: function () {}}
+```
 
 **实现原理：**
 
-1. 遍历每个作用域（Program、Function、Block），收集 `referenced` 为 `false` 的绑定
-2. 对函数声明：直接删除
-3. 对变量声明：仅当初始化表达式无副作用（经 `isPureExpression` 检查）时才删除
-4. 删除后重新爬取作用域，级联清理因本次删除而变为无引用的绑定，直到无新目标
+匹配所有**非计算**属性访问与对象成员，若属性名本身就是合法标识符（`/^[A-Za-z_$][A-Za-z0-9_$]*$/`），就把字符串字面量换成同名的 `Identifier`，并清掉 `computed` 标记。覆盖 `MemberExpression`、`ObjectProperty`、`ObjectMethod`、`ClassMethod` 四类节点。
 
-**不删除的情况：**
+**不处理的情况：**
 
-- 被引用或可能被引用的绑定
-- 初始化表达式有副作用（如函数调用），删除会改变程序行为
+- 数字键（`arr["0"]`）：换成点号写法无法通过语法检查；
+- 含连字符、空格等非标识符字符的键（`obj["data-id"]`）：语义上无法用点号表达；
+- 计算属性（`obj[expr]`）：键是表达式而非字面量。
+
+**阶段选择：**
+
+特意放在 `cleanup` 阶段。解码与内联阶段有大量规则用「属性名是不是字符串字面量」做判定，提前改写会让它们失效；放到最后则只影响最终产物的可读性，不干扰分析。
 
 **示例：**
 
 ```js
-// 处理前（inline.object-helpers 已内联 _0x 的全部引用）
-var _0x = {
-  a: function(x) { return x + 1; },
-  b: "hello",
-};
-var c = 1 + 2;
-doSomething();
+// 处理前
+var c = Object["create"](null);
+var o = { "ready": "go", "data-id": 7 };
 
 // 处理后
-doSomething();
+var c = Object.create(null);
+var o = { ready: "go", "data-id": 7 };   // 含连字符的键保持原样
 ```
 
 **默认启用：** ❌
+
+---
+
+## 附：生成输出的字符形态
+
+`generateSource` 默认带 `jsescOption: { minimal: true }`。
+
+`@babel/generator` 走 jsesc 默认配置时会把所有非 ASCII 字符转义成 `\uXXXX` / `\xXX`，于是刚还原出来的中文文案（如 `輕觸按鈕進行驗證`）又被写成 `\u8F15\u89F8…`，与反混淆的可读目标相悖。`minimal` 只转义语法上必须转义的字符，产物保持原文可读。需要通过 `generatorOptions` 覆盖时仍可自行传入。
